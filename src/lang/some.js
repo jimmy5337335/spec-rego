@@ -16,7 +16,7 @@
 // nested bodies, whose variables are their own), and the arguments are then read as
 // usual under each env those refs bound.
 
-import { walk } from '../core/ast-walk.js';
+import { children } from '../core/ast-walk.js';
 import { afterStages, beforeStage, onStageError } from '../core/compile.js';
 import { CODES, compileErrors, regoError } from '../core/errors.js';
 import { evaluate, intercept } from '../core/eval.js';
@@ -64,30 +64,33 @@ const GENERATING = { equal: 2, neq: 2, gt: 2, gte: 2, lt: 2, lte: 2, 'internal.m
 
 const CLOSURES = new Set(['ArrayCompr', 'SetCompr', 'ObjectCompr', 'Every', 'And', 'Or']);
 
+// The variables `node` names, nested bodies aside. A call's `fn` names a function,
+// never a variable: `object.union(…)` is no ref to a variable `object`, so neither
+// search below descends into it (doing so read the fn ref as a generating ref, its
+// evaluation undefined, and the comparison around it never ran).
 function varsIn(node, out) {
-  walk([node], (inner) => {
-    if (inner.kind === 'Var') out.add(inner.name);
-    return !CLOSURES.has(inner.kind);
-  });
+  if (CLOSURES.has(node.kind)) return out;
+  if (node.kind === 'Var') out.add(node.name);
+  const under = node.kind === 'Call' ? node.args : children(node);
+  for (const child of under) varsIn(child, out);
   return out;
 }
 
 // The refs under `term`, in order, that name a variable unbound in `env` in their path
 // (or as a non-root head): evaluating one binds that variable to each of its keys.
 function generatingRefs(term, env, out) {
-  walk([term], (inner) => {
-    if (CLOSURES.has(inner.kind)) return false;
-    if (inner.kind === 'Ref') {
-      const headVars = inner.head.kind === 'Var' && !ROOT_DOCUMENTS.includes(inner.head.name)
-        ? varsIn(inner.head, new Set()) : new Set();
-      const pathVars = new Set();
-      for (const segment of inner.path) varsIn(segment, pathVars);
-      const unbound = [...headVars, ...pathVars].some((name) => !env.isBound(name));
-      if (unbound && inner.path.length > 0) out.push(inner);
-      return false;
-    }
-    return true;
-  });
+  if (CLOSURES.has(term.kind)) return out;
+  if (term.kind === 'Ref') {
+    const headVars = term.head.kind === 'Var' && !ROOT_DOCUMENTS.includes(term.head.name)
+      ? varsIn(term.head, new Set()) : new Set();
+    const pathVars = new Set();
+    for (const segment of term.path) varsIn(segment, pathVars);
+    const unbound = [...headVars, ...pathVars].some((name) => !env.isBound(name));
+    if (unbound && term.path.length > 0) out.push(term);
+    return out;
+  }
+  const under = term.kind === 'Call' ? term.args : children(term);
+  for (const child of under) generatingRefs(child, env, out);
   return out;
 }
 
@@ -145,41 +148,53 @@ function carried(name, mode) {
 // `node` with each mention of a declared root document under it read as the variable
 // it is, nested bodies included: a comprehension captures the declaration around it,
 // and one of its own does not leak out. A `with` target names a document, never a local.
+// The rewrite is in place, node for node: other leaves mark the nodes they have seen
+// by identity (the collections leaf marks the query's own terms and its last literal,
+// to show a composite key as OPA writes it), and a copied node would orphan its mark.
 function rewriteFields(node, declared, mode, skipBody) {
-  const out = { ...node };
-  for (const field of Object.keys(out)) {
+  for (const field of Object.keys(node)) {
     if (field === 'target' && node.kind === 'Call') continue;
     if (field === 'fn' && node.kind === 'Call') continue;
     if (skipBody && field === 'body') continue;
-    out[field] = rewriteRoots(out[field], declared, mode);
+    node[field] = rewriteRoots(node[field], declared, mode);
   }
-  return out;
+  return node;
 }
 
 function rewriteRoots(node, declared, mode) {
   if (node === null || typeof node !== 'object') return node;
-  if (Array.isArray(node)) return node.map((item) => rewriteRoots(item, declared, mode));
+  if (Array.isArray(node)) {
+    for (let i = 0; i < node.length; i += 1) node[i] = rewriteRoots(node[i], declared, mode);
+    return node;
+  }
   if (typeof node.kind !== 'string') {
-    const modifier = node.target !== undefined && node.value !== undefined;
-    return modifier ? { ...node, value: rewriteRoots(node.value, declared, mode) } : node;
+    if (node.target !== undefined && node.value !== undefined) {
+      node.value = rewriteRoots(node.value, declared, mode);
+    }
+    return node;
   }
   if (node.kind === 'Var' && declared.has(rootOf(node.name))) {
-    return { ...node, name: carried(node.name, mode) };
+    node.name = carried(node.name, mode);
+    return node;
   }
   if (isRootRef(node) && declared.has(node.head.name)) {
-    return { ...asVariable(node), name: carried(node.head.name, mode) };
+    node.kind = 'Var';
+    node.name = carried(node.head.name, mode);
+    delete node.head;
+    delete node.path;
+    return node;
   }
   if (node.kind === 'Ref' && node.head.kind === 'Var' && declared.has(rootOf(node.head.name))) {
-    return {
-      ...node,
-      head: { ...node.head, name: carried(node.head.name, mode) },
-      path: node.path.map((segment) => rewriteRoots(segment, declared, mode)),
-    };
+    node.head.name = carried(node.head.name, mode);
+    for (let i = 0; i < node.path.length; i += 1) {
+      node.path[i] = rewriteRoots(node.path[i], declared, mode);
+    }
+    return node;
   }
   if (CLOSURES.has(node.kind) && Array.isArray(node.body)) {
-    const out = rewriteFields(node, declared, mode, true);
-    out.body = processBody(node.body, new Set(declared), mode);
-    return out;
+    rewriteFields(node, declared, mode, true);
+    node.body = processBody(node.body, new Set(declared), mode);
+    return node;
   }
   return rewriteFields(node, declared, mode, false);
 }
@@ -191,12 +206,14 @@ function processBody(body, declared, mode, isQuery = false) {
   for (const literal of body) {
     if (literal.kind === 'Some') {
       if (literal.with.length > 0) throw regoError(CODES.parse, 'unexpected with keyword');
-      const vars = literal.vars.map((v) => {
+      for (const v of literal.vars) {
         const root = rootOf(v.name);
-        if (root !== undefined) declared.add(root);
-        return root === undefined ? v : { ...v, name: carried(v.name, mode) };
-      });
-      if (!isQuery) out.push({ ...literal, vars });
+        if (root !== undefined) {
+          declared.add(root);
+          v.name = carried(v.name, mode);
+        }
+      }
+      if (!isQuery) out.push(literal);
       continue;
     }
     out.push(rewriteRoots(literal, declared, mode));
@@ -209,7 +226,7 @@ function processRule(rule, mode) {
     const declared = new Set();
     link.body = processBody(link.body, declared, mode);
     if (declared.size > 0) {
-      link.ref.path = link.ref.path.map((segment) => rewriteRoots(segment, declared, mode));
+      link.ref.path = rewriteRoots(link.ref.path, declared, mode);
       if (link.key !== null && link.key !== undefined) link.key = rewriteRoots(link.key, declared, mode);
       if (link.value !== null && link.value !== undefined) link.value = rewriteRoots(link.value, declared, mode);
     }
