@@ -74,3 +74,22 @@ test('declaration errors are OPA\'s', () => {
   assert.throws(() => run('some [x]; x = 1'),
     (err) => err.name === 'RegoError' && err.code === 'rego_parse_error');
 });
+
+test('the declared-root rewrite keeps the query nodes the collections leaf marked', () => {
+  // A composite key is shown with Go's escaping of <, > and & (L014-collections);
+  // copying the query's nodes in the rewrite orphaned that leaf's identity marks.
+  const shownKey = '["' + String.raw`\u003ca\u003e` + '"]';
+  assert.deepEqual(bound('x = {["<a>"]: 1}'), [{ x: { [shownKey]: 1 } }]);
+  assert.deepEqual(JSON.parse(run('{["<a>"]: 1}'))[0].expressions[0].value, { [shownKey]: 1 });
+  assert.deepEqual(bound('some input; input = {["<a>"]: 1}'),
+    [{ input: { [shownKey]: 1 } }]);
+});
+
+test('a dotted call in a comparison is no generating ref', () => {
+  // `object.union` names a function, not a variable `object` to generate from:
+  // the comparison must run (and meet that leaf's stub), not silently answer [].
+  assert.throws(() => run('object.union({"a": 1}, {}) == {"a": 1}'),
+    (err) => err.name === 'RegoError' && err.code === 'spec_rego_not_implemented');
+  assert.throws(() => run('"a" in object.keys({"a": 1})'),
+    (err) => err.name === 'RegoError' && err.code === 'spec_rego_not_implemented');
+});
